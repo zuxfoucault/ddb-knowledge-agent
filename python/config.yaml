@@ -1,0 +1,41 @@
+# Python port config — mirrors src/main/resources/application.yml
+server:
+  port: 8090
+
+agent:
+  routing:
+    simple-threshold: 3
+    medium-threshold: 6
+    classifier-model: "gemini-3.1-flash-lite"
+    simple-tier-model: "gemini-3.1-flash-lite"
+    medium-tier-model: "gemini-2.5-flash"
+    complex-tier-model: "gemini-3.5-flash"
+  cache:
+    # Threshold for semantic cache hit (1.0 is exact match)
+    semantic-threshold: 0.92
+  ingest:
+    docs-path: "local_test_docs"        # resolved relative to repo root if not absolute
+    chunking-strategy: "recursive-1000-200"
+  pricing:
+    # USD per 1M tokens. Keys are model names with dots removed (see audit.find_prices).
+    gemini-35-flash:
+      input-price-per-1m: 1.50
+      output-price-per-1m: 9.00
+    gemini-3-flash:
+      input-price-per-1m: 0.50
+      output-price-per-1m: 3.00
+    gemini-31-flash-lite:
+      input-price-per-1m: 0.25
+      output-price-per-1m: 1.50
+    gemini-31-flash-lite-preview:
+      input-price-per-1m: 0.25
+      output-price-per-1m: 1.50
+    gemini-25-pro:
+      input-price-per-1m: 1.25
+      output-price-per-1m: 10.00
+    gemini-25-flash:
+      input-price-per-1m: 0.30
+      output-price-per-1m: 2.50
+    gemini-25-flash-lite:
+      input-price-per-1m: 0.10
+      output-price-per-1m: 0.40
