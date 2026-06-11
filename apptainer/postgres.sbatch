@@ -8,9 +8,13 @@
 #SBATCH --time=08:00:00             # DB lives for the job's walltime, then shuts down
 # #SBATCH --partition=cpu           # <-- uncomment / set to your cluster's partition
 #
-# Runs PostgreSQL+pgvector inside Apptainer for the lifetime of a Slurm job.
+# Runs PostgreSQL+pgvector (+ pgweb) inside Apptainer for the lifetime of a Slurm job.
 # Submit with:   sbatch apptainer/postgres.sbatch
-# The DB runs in the FOREGROUND so the job stays alive; scancel <jobid> stops it.
+# The job blocks until walltime or scancel; both processes are torn down on exit.
+#
+# NOTE: we use `apptainer run`/`exec`, NOT `apptainer instance start` — these OCI
+# images only carry their startup in the *runscript*, so `instance start` would
+# bring up a container with no postgres inside (empty startscript).
 set -euo pipefail
 
 module load apptainer 2>/dev/null || true
@@ -20,6 +24,7 @@ POSTGRES_DB=ddb_agent
 POSTGRES_USER=user
 POSTGRES_PASSWORD=password
 PGPORT=5432
+PGWEB_PORT=8081
 
 # Resolve the repo dir even when Slurm copies the script elsewhere.
 REPO_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
@@ -27,15 +32,19 @@ BASE="${REPO_DIR}/.apptainer-pg"
 DATA="${BASE}/data"
 RUN="${BASE}/run"
 SIF="${BASE}/pgvector_pg16.sif"
+PGWEB_SIF="${BASE}/pgweb.sif"
 CONN="${BASE}/connection.env"        # how to reach the DB; written once it's up
 mkdir -p "${DATA}" "${RUN}"
 
-# ---- build the image once (do this on a node with network, e.g. login) -----
-if [[ ! -f "${SIF}" ]]; then
-  echo ">> ${SIF} missing. Pull it first on a node with internet:" >&2
-  echo "     module load apptainer && apptainer pull ${SIF} docker://pgvector/pgvector:pg16" >&2
-  exit 1
-fi
+# ---- build the images once (do this on a node with network, e.g. login) ----
+for img in "${SIF}:docker://pgvector/pgvector:pg16" "${PGWEB_SIF}:docker://sosedoff/pgweb"; do
+  f="${img%%:docker://*}"; src="docker://${img##*:docker://}"
+  if [[ ! -f "${f}" ]]; then
+    echo ">> ${f} missing. Pull it first on a node with internet:" >&2
+    echo "     module load apptainer && apptainer pull ${f} ${src}" >&2
+    exit 1
+  fi
+done
 
 # ---- advertise where to connect --------------------------------------------
 NODE="$(hostname -f 2>/dev/null || hostname)"
@@ -51,20 +60,48 @@ EOF
 
 echo ">> PostgreSQL job ${SLURM_JOB_ID:-?} starting on node: ${NODE}"
 echo ">> connect from another job/node using: ${NODE}:${PGPORT}"
+echo ">> pgweb UI on this node: http://${NODE}:${PGWEB_PORT}  (tunnel to reach it)"
 echo ">> connection details written to: ${CONN}"
 echo ">> (your app must run on this node or one that can route to it)"
 
-# Stop the instance cleanly if Slurm sends SIGTERM at walltime/scancel.
-cleanup() { echo ">> shutting down postgres"; rm -f "${CONN}"; }
+# Stop both processes cleanly on walltime/scancel (Slurm sends SIGTERM).
+PG_BGPID=""; PGWEB_BGPID=""
+cleanup() {
+  echo ">> shutting down pgweb + postgres"
+  [[ -n "${PGWEB_BGPID}" ]] && kill "${PGWEB_BGPID}" 2>/dev/null || true
+  [[ -n "${PG_BGPID}" ]]    && kill "${PG_BGPID}"    2>/dev/null || true   # SIGTERM -> clean DB shutdown
+  rm -f "${CONN}"
+}
 trap cleanup EXIT TERM INT
 
-# ---- run postgres in the FOREGROUND for the job's lifetime ------------------
-exec apptainer run \
+# ---- start postgres in the background via the runscript --------------------
+apptainer run \
   --bind "${DATA}:/var/lib/postgresql/data" \
   --bind "${RUN}:/var/run/postgresql" \
   --env "POSTGRES_DB=${POSTGRES_DB}" \
   --env "POSTGRES_USER=${POSTGRES_USER}" \
   --env "POSTGRES_PASSWORD=${POSTGRES_PASSWORD}" \
   --env "PGDATA=/var/lib/postgresql/data" \
-  "${SIF}" \
-  postgres -c listen_addresses='*' -c port="${PGPORT}"
+  "${SIF}" postgres -c listen_addresses='*' -c port="${PGPORT}" &
+PG_BGPID=$!
+
+# ---- wait for postgres, then start pgweb (co-located -> 127.0.0.1) ----------
+echo ">> waiting for postgres to accept connections..."
+for _ in $(seq 1 60); do
+  if apptainer exec --bind "${RUN}:/var/run/postgresql" "${SIF}" \
+       pg_isready -h 127.0.0.1 -p "${PGPORT}" -U "${POSTGRES_USER}" -q 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+
+# `exec /usr/bin/pgweb ...` bypasses the image's baked-in `--listen=8081`.
+apptainer exec \
+  --env "PGWEB_DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${PGPORT}/${POSTGRES_DB}?sslmode=disable" \
+  "${PGWEB_SIF}" /usr/bin/pgweb --bind=0.0.0.0 --listen="${PGWEB_PORT}" &
+PGWEB_BGPID=$!
+
+echo ">> postgres + pgweb up. blocking until walltime or scancel..."
+
+# Keep the job alive; exit (-> cleanup) when postgres dies underneath us.
+wait "${PG_BGPID}"
